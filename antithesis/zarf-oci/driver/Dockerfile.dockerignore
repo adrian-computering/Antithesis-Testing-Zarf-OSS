@@ -1,0 +1,6 @@
+.git
+site
+**/node_modules
+antithesis/zarf-oci/config
+antithesis/zarf-oci/repro
+build

@@ -1,0 +1,31 @@
+services:
+  reg1:
+    container_name: reg1
+    hostname: reg1
+    platform: linux/amd64
+    image: zarf-antithesis-registry:latest
+    build:
+      context: ../registry
+    environment:
+      REGISTRY_LOG_LEVEL: error
+      REGISTRY_LOG_ACCESSLOG_DISABLED: "true"
+  reg2:
+    container_name: reg2
+    hostname: reg2
+    platform: linux/amd64
+    image: zarf-antithesis-registry:latest
+    environment:
+      REGISTRY_LOG_LEVEL: error
+      REGISTRY_LOG_ACCESSLOG_DISABLED: "true"
+  driver:
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    image: zarf-antithesis-driver:latest
+    build:
+      context: ../../..
+      dockerfile: antithesis/zarf-oci/driver/Dockerfile
+    environment:
+      REG1: reg1:5000
+      REG2: reg2:5000
+    depends_on: [reg1, reg2]
