@@ -1,156 +1,337 @@
 # Findings: Zarf v1.1.0, zarf-oci workload
 
-Ranked by impact. Every finding here was reproduced outside Antithesis with
-a standalone repro. Findings 1 and 3 used the official
-`zarf_v1.1.0_Linux_amd64` release binary (sha256
-`1d0c3f56cc29cce62610d81830efd7a08e46f57a94839c5feb7ee90edc81a844`).
-Finding 2 used Zarf v1.1.0's public Go packages; the only local change to
-the module was adding the test dependencies.
+Ranked by significance (score out of 10). Every finding here reproduces
+outside Antithesis with a standalone repro in `antithesis/zarf-oci/repro/`:
 
-## 1. `zarf package verify` / pull / deploy accept an OCI package with a missing component layer (high)
+- Findings 1, 3, 4 and 5 use the official `zarf_v1.1.0_Linux_amd64` release
+  binary (sha256
+  `1d0c3f56cc29cce62610d81830efd7a08e46f57a94839c5feb7ee90edc81a844`).
+- Finding 2 uses Zarf v1.1.0's public Go packages. It builds against an
+  unmodified v1.1.0 checkout.
+- Every repro was also run against the official v1.2.0 binary (sha256
+  `e1b446ab0c863b85a87e1063b47f841885fc6e42cb377cd5cc7ce8fe6e6e23bf`,
+  released 2026-12-18) to record which findings are still open.
+
+Runs: shakeout `0aa4251d55da0a6c3cae81643eb16262-69-2` (12 compute hours) and
+main `780ffe10d8bbc8b781834c76aace4bb7-69-2` (36 compute hours). The run
+evidence below comes from every counterexample of each failing property, with
+their assertion details, and from log slices of representative timelines.
+
+**Reading the counts.** The Go SDK emits an assertion at most once per
+pass/fail outcome per process. So a count of N means the property went wrong
+in about N timelines. It is not a failure rate.
+
+| # | Finding | Score | v1.2.0 | Upstream |
+|---|---|---|---|---|
+| 1 | `verify` accepts an OCI package with a missing or replaced component layer | 6 | Fixed | #5798, fixed by #5830 |
+| 4 | `create` exits 0 with an empty or truncated package on a full disk | 4 | **Open** | `mholt/archives` PRs #90, #98 (open) |
+| 2 | OCI load can record another package's digest | 4 | Fixed | #5096 (open), fixed by #5734 |
+| 3 | Failed loads leak their downloaded or decompressed copy | 3 | **Tarball path open** | Same class as #3705; OCI path fixed by #5734 |
+| 5 | `create` exits 1 but leaves a truncated file under the final name | 1 | **Open** | Not tracked |
+
+## 1. `zarf package verify` accepts an OCI package with a missing or replaced component layer (6/10, fixed in v1.2.0)
 
 **Guarantee broken.** `zarf package verify`: "Verify the cryptographic
 signature (if signed) and checksum integrity of a Zarf package. Returns exit
 code 0 if valid, non-zero if verification fails."
 
-**What happens.** If a registry manifest omits a component's layer
-(`components/<name>.tar`), Zarf loads the package successfully, even with
-`--verify always` and the correct `--key`. `zarf package verify oci://…`
-prints `Verified OK` and exits 0. `zarf package pull` writes a tarball
-that `zarf package verify` then rejects:
-`file components/extra.tar from checksum missing in layout`.
+**What happens on v1.1.0.**
 
-**Root cause.** `src/pkg/zoci/pull.go` `LayersFromComponents` appends
-`root.Locate(...)` for every requested component, even when the manifest has
-no such layer (an empty descriptor). In `src/pkg/packager/pull.go`
-`pullOCI`, `isPartial = len(root.Layers) != len(layersToPull)`. The empty
-descriptor makes those lengths differ, so the pull is marked partial even
-though no component was filtered out. In
-`src/pkg/packager/layout/package.go` `validatePackageIntegrity`, partial
-loads skip checksum entries whose files are missing, so the missing
-component's files are never checked. The signature covers `zarf.yaml`, and
-`zarf.yaml` still lists the component, so the signature verifies too.
+- `zarf package verify oci://…` prints `Verified OK` and exits 0, even with
+  the correct `--key`, when the manifest either:
+  - omits a component's layer (`components/<name>.tar`), or
+  - points that layer at different content (`01b-…`).
+- `zarf package pull` of the missing-layer package exits 0 and writes a
+  tarball, which `verify` then rejects with
+  `file components/extra.tar from checksum missing in layout`.
+- `zarf package deploy --verify=always` of the missing-layer package **deploys
+  the earlier components, then fails** on the missing one with
+  `component extra does not exist in package`. That's a partial deployment.
+- Deploy of the replaced-layer package fails at load, before deploying
+  anything, because a full pull checks every downloaded file against
+  `checksums.txt`.
 
-**Impact.** A registry that serves an incomplete package (corruption, a
-broken mirror, or deliberate tampering) passes Zarf's integrity and
-signature checks for OCI sources. This defeats the "verify before
-deploying to the air gap" workflow: the package only fails later, or only
-once it becomes a tarball. Detection should not depend on the source type.
+**Root cause.** There are two mechanisms, and both end in
+`validatePackageIntegrity` (`src/pkg/packager/layout/package.go`). For partial
+loads, it skips checksum entries whose files are missing.
 
-**Repro.** `antithesis/zarf-oci/repro/01-missing-component-layer.sh`. It needs
-docker, curl, jq and `ZARF=/path/to/zarf`. It exits 0 when the bug
-reproduces.
+- **`verify`.** It loads OCI sources with an empty
+  `LayerSelection{}` (`src/cmd/package.go`), so only metadata layers are
+  pulled. The load is always partial, so **no component file is checked at
+  all**, whether missing or modified. This is upstream
+  [#5798](https://github.com/zarf-dev/zarf/issues/5798).
+- **Full pulls (pull, deploy, inspect).**
+  `zoci.LayersFromComponents` appends `root.Locate(...)` for every requested
+  component, even when the manifest has no such layer (an empty
+  descriptor). `pullOCI` then sets
+  `isPartial = len(root.Layers) != len(layersToPull)`, and the extra empty
+  descriptor makes that true. So a missing layer is skipped, while a present
+  but modified layer is still caught.
+
+The signature covers `zarf.yaml`, which still lists the component, so the
+signature verifies too.
+
+**Impact.** A registry that serves an incomplete or altered package passes
+`verify` for OCI sources. That registry could be corrupted, a broken mirror,
+or deliberately tampered with. This defeats the "verify before carrying it
+across the air gap" workflow.
+
+The score is 6 rather than High because:
+
+- nothing altered can be *deployed*: every consuming path fails closed;
+- the worst deploy-time effect is the partial deploy from a missing layer.
+
+**Repros.**
+
+- `01-missing-component-layer.sh` (the original)
+- `01a-missing-layer-partial-deploy.sh` (minimal, and shows the partial
+  deploy)
+- `01b-modified-component-layer.sh` (the #5798 variant)
+
+**Upstream.**
+
+- [#5798](https://github.com/zarf-dev/zarf/issues/5798), "zarf package verify
+  does not verify checksums of non-metadata OCI layers", was opened
+  2026-12-15 and is closed.
+- Its PR [#5810](https://github.com/zarf-dev/zarf/pull/5810) was closed
+  without merging.
+- The fix that shipped is
+  [#5830](https://github.com/zarf-dev/zarf/pull/5830) (merged 2026-12-18, in
+  v1.2.0). For partial loads, it checks every manifest layer digest against
+  `checksums.txt` (`validateManifestChecksums`).
+- v1.2.0 rejects both variants:
+  - `package file "components/extra.tar" from checksums.txt is missing from the OCI manifest`
+  - `OCI layer digest for "components/extra.tar" does not match checksums.txt`
+- v1.1.1 is still affected.
 
 **Antithesis.** Property "a package whose manifest lacks one of its
-component layers is rejected" failed (shakeout run
-`0aa4251d55da0a6c3cae81643eb16262-69-2`: 70 failing examples; main run
-`780ffe10d8bbc8b781834c76aace4bb7-69-2`: 151).
+component layers is rejected" failed in 151 main-run timelines and 78
+shakeout timelines. In every main-run counterexample:
 
-## 2. A package loaded from OCI can report another package's digest (medium)
+- `missing` is non-empty (`docs.tar` 105, `extra.tar` 103, `tools.tar` 69)
+- nothing is mixed
+- the load succeeded
+
+The tamper rule loads with `--verify never`, so signature-path behaviour comes
+from the local repros.
+
+## 4. `zarf package create` exits 0 but writes an empty or truncated package when the disk fills (4/10, open in v1.2.0)
+
+*This was listed as an open question in the original write-up.*
+
+**Guarantee broken.** `create` exiting 0 means the package was written.
+Zarf's own `archive.Compress` deliberately passes up the output file's close
+error (`errors.Join(err, out.Close())`).
+
+**What happens.** If the output filesystem fills during the final flush of
+the archive, `create` exits 0:
+
+- With a little space left, the package is truncated. Loading it fails with
+  `unexpected EOF`.
+- With no space left, the package is 0 bytes. Loading it fails with
+  `open <tmp>/zarf-NNN/zarf.yaml: no such file or directory`, because an
+  empty `.tar.zst` "decompresses" to nothing.
+
+**Root cause.** The vendored `github.com/mholt/archives` v0.1.5 drops two
+close errors:
+
+- `CompressedArchive.Archive` does `defer wc.Close()` on the zstd writer
+  (`formats.go:256`).
+- `Tar.Archive` does `defer tw.Close()` on the tar writer (`tar.go:72`).
+
+zstd keeps the last block (up to about 128 KiB) until `Close()`. So for small
+packages, and for the tail of any package, an ENOSPC there is lost.
+
+**Impact.** A pipeline can publish an unusable package, or carry one across
+the air gap, on a "successful" build. It is caught only at the next load.
+
+**Repro.** `04-create-silent-success-on-full-disk.sh`, with two modes:
+
+- a nearly full filesystem: exit 0 and 64 KiB of a larger package;
+- a completely full one: exit 0 and a 0-byte package.
+
+It reproduces on v1.1.0 and v1.2.0 (both vendor archives v0.1.5).
+
+**Upstream.** There's no Zarf issue. The root cause has two open, unmerged
+PRs in `mholt/archives`:
+
+- [#90](https://github.com/mholt/archives/pull/90), "Return compression close
+  errors during archive creation" (2026-10-10)
+- [#98](https://github.com/mholt/archives/pull/98), "Return TAR and ZIP writer
+  close errors from archive methods" (2026-11-19)
+
+The latest archives release, v0.1.5 (2025-10-13), predates both. Zarf could
+also defend itself by syncing and re-reading or verifying the output before
+returning.
+
+**Antithesis.** Property "the digest of a created package can be computed"
+failed with exactly this error in 12 main-run timelines (vtime 165-478) and 1
+shakeout timeline (vtime 156.5). All of them came after the disk filled. The
+other 6 main-run failures of that property were plain ENOSPC during
+decompression.
+
+## 2. A package loaded from OCI can record another package's digest (4/10, fixed in v1.2.0)
 
 **Guarantee broken.** `PackageLayout.Digest()` is "the OCI manifest digest
-for this package layout". `zarf package deploy` stores it in the
-deployed-package secret (`deploy.go`: `deployedPkg.Digest =
-pkgLayout.Digest()`), and `PackageDigest` returns it for cluster sources.
+for this package layout". It reaches users in three places:
+
+- `zarf package deploy` stores it in the deployed-package secret
+  (`deploy.go:308`).
+- `deploy` also stores it in the deploy event history (`deploy.go:347`).
+- `zarf package digest <deployed package>` returns the stored value.
 
 **What happens.** While a tag is being re-published, a load of that tag can
-return the contents of package B but report package A's digest.
+return package B's contents but report package A's digest.
 
-**Root cause.** `pullOCI` calls `remote.ResolveRoot(ctx)` (resolving the
-tag) and keeps that descriptor. It then calls `FetchZarfYAML` /
-`AssembleLayers` / `FetchRoot`, and the first of these resolves the tag again
-(`OrasRemote.FetchRoot` → `ResolveRoot`) and caches that root. All
-contents come from the second resolution, but
-`pkgLayout.SetRegistryDigest(desc.Digest.String())` uses the first. The fix
-is to fetch the root by the digest resolved first, so the tag is resolved
-only once.
+**Root cause.** `pullOCI` keeps the descriptor from `remote.ResolveRoot(ctx)`.
+The next call, `FetchZarfYAML`, then resolves the tag again
+(`OrasRemote.FetchRoot` → `ResolveRoot`) and caches that root. Every piece of
+content comes from the second resolution, but
+`SetRegistryDigest(desc.Digest.String())` uses the first.
 
-**Impact.** Mutable tags (`:latest`, re-published release tags, CI
-pipelines) during a deploy: the cluster's record of which package version is
-deployed names a version that wasn't deployed. Anything that audits or
-compares digests (drift detection, `zarf package list`, upgrades keyed on
-digest) is misled. The contents themselves still pass integrity checks.
+**Impact.** This happens with a mutable tag that is re-published during the
+few milliseconds between the two resolutions. The record names a version that
+wasn't deployed, while the contents are still self-consistent and verified.
+Pinning by digest avoids it.
 
-**Repro.** `go run ./antithesis/zarf-oci/repro/digest-race` against a
-registry at `REG` (default `localhost:5055`). Locally, 3 of 22 loads
-reported the other package's digest.
+**Repro.** `go run ./antithesis/zarf-oci/repro/digest-race`. On v1.1.0 it
+reproduced 3 of 3 times; each mismatch named exactly the other version's
+digest. On v1.2.0 there were 0 mismatches in about 12,500 loads, and both
+versions were observed.
+
+**Upstream.**
+
+- [#5096](https://github.com/zarf-dev/zarf/issues/5096) (open since
+  2026-07-23) describes this race for `ResolveRoot` plus `FetchZarfYAML`.
+- It was fixed by [#5734](https://github.com/zarf-dev/zarf/pull/5734)
+  (merged 2026-12-17, in v1.2.0), which introduces `FetchRootSnapshot`. Its
+  notes say: "OCI package loads keep using the manifest selected at the start,
+  even if the registry tag moves during the operation".
+- #5096 can probably be closed.
 
 **Antithesis.** Property "the digest Zarf reports for a pulled package is
-the digest of the package it returned" failed (shakeout: 65 failing
-examples; main run: 153). Every main-run example had at least two candidate
-packages for the tag and correct contents: the race, and nothing else.
+the digest of the package it returned" failed in 153 main-run timelines and
+75 shakeout timelines. In every counterexample:
 
-## 3. A failed OCI package load leaks the downloaded package on disk (medium-low)
+- there were at least 2 candidate packages
+- the contents matched
+- the pull was in the concurrent rule phase
 
-**Guarantee broken.** Zarf cleans up the temporary directories it creates.
-`LoadPackage` removes its own workspace with
-`defer os.RemoveAll(tmpDir)`, and successful loads leave nothing behind.
+None was in the quiescent check, where nothing is published concurrently, and
+the passing evaluations include 136 single-candidate pulls. The driver doesn't
+log candidate digests, so the run alone can't show that the reported digest
+belongs to another candidate. The local repro shows it.
 
-**What happens.** Every `deploy`, `mirror-resources`, `inspect` or
-`verify` of an `oci://` source that fails while downloading, or that fails
-the checksum or signature check, leaves a `zarf-*` directory in the temp
-directory holding everything downloaded so far. For deploy and
-mirror-resources that is the full package, images included. Five
-`mirror-resources` runs with the wrong `--key` left 26 MB behind (5 x a
-5 MiB package).
+## 3. A failed package load leaks its downloaded or decompressed copy (3/10, OCI path fixed in v1.2.0, tarball path open)
 
-**Root cause.** `src/pkg/packager/pull.go` `pullOCI` calls
-`utils.MakeTempDir`, then returns early without removing it when
-`remote.PullPackage` or `layout.LoadFromDir` fails. The CLI never removes
-its temp root.
+**Expected behaviour (not a documented guarantee).** Zarf cleans up the
+temporary directories it creates. Successful loads leave nothing behind.
 
-**Impact.** Air-gapped hosts and CI runners that retry against a flaky
-registry, or that repeatedly reject bad packages, fill their disk with
-package copies. Packages are often gigabytes because they include images.
-In the Antithesis run this filled the driver container's disk: package
-creation began to fail with `no space left on device`.
+**What happens.** Every `deploy`, `mirror-resources`, `inspect` or `verify`
+that fails, while downloading or decompressing or on a checksum or signature
+check, leaves a `zarf-*` directory in the temp directory holding everything
+fetched so far. The repros show the scale:
 
-**Repro.** `antithesis/zarf-oci/repro/03-failed-oci-load-leaks-tempdir.sh`
-(`ZARF=/path/to/zarf`; exits 0 when the bug reproduces).
+- Five `mirror-resources` runs of an `oci://` package with the wrong `--key`
+  left 26 MB behind.
+- Three failed `verify` runs of a local tarball left 16 MB behind.
 
-**Antithesis.** Seen as property "creating a package from a valid
-definition succeeds" failing with `no space left on device` (main run
-`780ffe10d8bbc8b781834c76aace4bb7-69-2`, 2 failing examples). The workload
-now removes leaked directories older than 90 s, so this no longer masks
-other results.
+**Root cause.** Two places return early without removing their temp
+directory:
 
-## Not bugs (classified during triage)
+- `pullOCI` (`src/pkg/packager/pull.go`), when `PullPackage` or `LoadFromDir`
+  fails.
+- `layout.LoadFromTar` (`src/pkg/packager/layout/package.go`), when
+  decompression or `LoadFromDir` fails. Tarball, split and http sources all go
+  through it.
 
-- **Registry exits with code 2** (`No unexpected container exits`): each
-  exit coincides with an Antithesis `stop` fault on that container (for
-  example, `reg1` died at vtime 10.5034 and a `stop` fault on `reg1` was
-  logged at 10.5154). These are expected, and the registry is third-party
-  software.
-- **Quiescent pull failed with `lookup reg1 ... no such host`** (main run, 1
-  example at vtime 337.14): Antithesis killed `reg1` at 325.68 and restarted
-  it at 336.73, and the quiescent check started 0.4 s later. That is
-  transient DNS and network recovery after a restart. My check pulled only
-  once, which was a workload bug; it now retries for 60 s.
-- **Disk exhaustion in the main run's later timelines**: once the disk was
-  full, package creation failed (`no space left on device`, 28 + 11 + 18
-  examples across three create/digest properties), quiescent pulls failed
-  (`failed to copy content ... no space left on device`), and a killed
-  `reg1` crash-looped on restart (`died` events at 333.6-353.99 and no
-  successful start). `reg2` logged `filesystem: write /var/lib/registry/...`
-  errors, and "registries serve requests within 90s" failed (9 examples).
-  These are consequences of the full disk (finding 3's leak plus the
-  driver's caches), not separate bugs.
-- Earlier local failures were workload bugs, fixed before any run: stale
-  registry state between local runs, a model reset per hegel test case,
-  copy candidates resolved after pruning, the tamper rule reading an OCI
-  index as a manifest, and signature layers counted as tampering under
-  `--verify never`.
+**Upstream.**
 
-## Open questions
+- The general problem was reported in
+  [#3705](https://github.com/zarf-dev/zarf/issues/3705) and closed in 2025 by
+  #4234 ("fix: cleanup temp directory on pull and differential package
+  loads"). The failure paths above were still leaking in v1.1.0.
+- The OCI path is fixed in v1.2.0 by
+  [#5734](https://github.com/zarf-dev/zarf/pull/5734), which adds a deferred
+  `RemoveAll` on error.
+- **The `LoadFromTar` path is still open in v1.2.0 and isn't tracked.**
 
-- **`PackageDigest` of a just-created tarball: `zarf.yaml` missing** (main
-  run, 10 examples, e.g. vtime 190.33 on input hash 4695007167238505898):
-  `packager.Create` returned success, then `LoadFromTar` on its output found
-  no `zarf.yaml`, with no write error in the driver's log for that timeline.
-  Not explained within the 1-hour budget. Candidates: a write that failed
-  silently on the full disk, or a driver-side temp-directory lifecycle issue.
-  Not reported as a Zarf bug.
-- **Minor, confirmed locally:** when the output filesystem fills up,
-  `zarf package create` exits 1 but leaves a truncated
-  `zarf-package-*.tar.zst` under the final name (4 MiB of a larger
-  package on a 4 MiB tmpfs), and `inspect` then fails with `unexpected EOF`.
+**Repros.** `03-failed-oci-load-leaks-tempdir.sh` (fixed in v1.2.0) and
+`03b-failed-tarball-load-leaks-tempdir.sh` (still reproduces on v1.2.0).
+
+**Antithesis.** The main run's disk filled at about vtime 157 (25,154 ENOSPC
+events). This leak contributed, but the run also grew:
+
+- the driver's unbounded OCI layer cache (`/work/cache`)
+- the registries' own storage, which shares the disk
+
+The share from each wasn't measured. The shakeout run also hit ENOSPC, at
+vtime 151.
+
+## 5. `create` on a full disk exits 1 but leaves a truncated file under the final name (1/10, open)
+
+When the output filesystem fills partway through the archive, `create`
+correctly exits 1. But it leaves a truncated `zarf-package-*.tar.zst` under
+the final name: 4 MiB of an 8 MiB package on a 4 MiB tmpfs. `inspect` then
+fails with `unexpected EOF`. The error is reported, and nothing promises
+atomic output, so this is a nit. Writing to a temporary name and renaming
+would fix it, and would also make finding 4 easier to fix. Repro:
+`05-create-full-disk-leaves-truncated-file.sh`. It still reproduces on v1.2.0.
+
+## Not bugs
+
+- **Registry exits with code 2** (`No unexpected container exits`: 126 for
+  `reg1` and 129 for `reg2` in the main run, 0 passing).
+  - All 255 are followed within 1 s by an Antithesis `stop` fault on the same
+    container.
+  - `registry:3` is a Go program running as PID 1. On SIGTERM it can't
+    re-raise the signal and exits with 2; confirmed locally
+    (`docker stop` → 2, `SIGKILL` → 137).
+  - Kill faults give 137, which the property exempts.
+  - Recommendation: set `init: true` on the registries, so these become 143
+    and a real registry crash would show up.
+- **Quiescent pull failures** ("after faults stop, every tag with an
+  acknowledged publish can be pulled", 27 in the main run):
+  - 18 are `no space left on device` (see finding 3).
+  - 9 are `could not resolve registry transport … refusing to downgrade to
+    plain HTTP`, between vtime 312 and 416, after a registry kill or stop.
+  - Mechanism for the 9: even with `PlainHTTP`, Zarf probes the scheme, and it
+    caches a failed probe across the whole process for 30 s
+    (`src/pkg/ocischeme/ocischeme.go`, `negativeCacheTTL`). In the timeline we
+    checked, `reg1` was killed at 306.87 and restarted at 309.83. The driver's
+    own health check then saw it up, but Zarf kept returning the stale
+    `lookup reg1 … no such host` error at 312.74.
+  - This is by design (and mostly invisible in the CLI, where each process is
+    short-lived). The check now retries for 60 s, which outlasts the cache.
+- **"Registries serve requests within 90s of faults stopping"** (9 main-run
+  examples, vtime 400-668). These are disk fallout. In the timeline we
+  checked, the registry's own writes were failing with
+  `filesystem: write …: no space left on device` (43 times). A `reg1` killed
+  at 303.79 never restarted, and the check gave up at 400.43.
+- **Creation failures** ("creating a package from a valid definition
+  succeeds", 28; "a created package loads from its tarball", 11): all are
+  `no space left on device`.
+- Earlier local failures were workload bugs, fixed before any run:
+  - stale registry state between local runs
+  - a model reset per hegel test case
+  - copy candidates resolved after pruning
+  - the tamper rule reading an OCI index as a manifest
+  - signature layers counted as tampering under `--verify never`
+
+## Corrections to the original write-up
+
+- **Run length:** "1 hour of Antithesis time" was wall-clock time. The runs
+  took about 20 and 50 minutes and used 12 and 36 compute hours.
+- **Shakeout counts:** they are 78 (missing layer) and 75 (digest), not 70
+  and 65.
+- **Finding 1's deploy claim:** "passes verify, pull and deploy" overstated
+  deploy. Deploy fails, but only after a partial deployment.
+- **Finding 1's root cause for `verify`:** it's the metadata-only layer
+  selection (#5798), not only the empty-descriptor length mismatch.
+- **Finding 3 in the main run:** the evidence is 28 ENOSPC create failures,
+  not 2. The leak is one contributor to the full disk, not shown to be the
+  only cause.
+- **Quiescent failures:** there were 9 unreachable-registry failures, not 1,
+  and the mechanism is Zarf's negative probe cache, not DNS recovery.
+- **The `zarf.yaml`-missing open question:** it is a Zarf bug (finding 4),
+  with 12 occurrences, not 10.
